@@ -1,0 +1,88 @@
+"""Configuration management with safe defaults and independent feature flags."""
+from dataclasses import dataclass, field, asdict
+import json
+import os
+from pathlib import Path
+
+
+DEFAULT_CONFIG_PATH = os.environ.get(
+    "EMBY_ENHANCER_CONFIG", "/etc/emby-enhancer/config.json"
+)
+
+
+@dataclass
+class EnhancerConfig:
+    emby_url: str = "http://127.0.0.1:8096"
+    admin_credentials_path: str = "/root/emby-deploy/admin-credentials.json"
+    emby_library_db: str = "/var/lib/emby/data/library.db"
+    state_dir: str = "/var/lib/emby-enhancer"
+    trigger_file: str = "/var/lib/emby-enhancer/inbox.trigger"
+    library_roots: list = field(
+        default_factory=lambda: [
+            "/srv/emby/openlist/library_movies",
+            "/srv/emby/openlist/library_series",
+        ]
+    )
+
+    # Independent module feature flags
+    enable_search: bool = True
+    enable_multiversion: bool = True
+    enable_mediainfo: bool = True
+    enable_douban: bool = True
+    enable_intro_skip: bool = True
+    enable_memory_guard: bool = True
+
+    # Search engine tuning
+    search_refresh_seconds: int = 180
+    search_max_results: int = 60
+
+    # MediaInfo auto-preprobe tuning
+    mediainfo_delay_seconds: float = 1.5
+    mediainfo_batch_limit: int = 30
+    mediainfo_poll_seconds: int = 120
+
+    # Douban enricher tuning (strictly rate-limited)
+    douban_delay_seconds: float = 4.0
+    douban_batch_limit: int = 15
+    douban_poll_seconds: int = 300
+    douban_write_rating_to_tagline: bool = True
+
+    # Intro/Outro skip tuning
+    intro_delay_seconds: float = 1.5
+    intro_batch_limit: int = 25
+    intro_poll_seconds: int = 300
+
+    # Memory watchdog guard tuning
+    memory_limit_mb: int = 2200
+    memory_check_seconds: int = 120
+    memory_restart_cooldown_seconds: int = 3600
+
+    # Daemon loop base sleep
+    daemon_tick_seconds: int = 10
+
+    @property
+    def db_path(self) -> Path:
+        return Path(self.state_dir) / "enhancer.sqlite3"
+
+    @property
+    def status_path(self) -> Path:
+        return Path(self.state_dir) / "status.json"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def load_config(path: str | None = None) -> EnhancerConfig:
+    cfg = EnhancerConfig()
+    target = Path(path or DEFAULT_CONFIG_PATH)
+    if target.exists():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                valid_fields = set(cfg.to_dict().keys())
+                for k, v in raw.items():
+                    if k in valid_fields:
+                        setattr(cfg, k, v)
+        except Exception:
+            pass
+    return cfg

@@ -1,0 +1,33 @@
+{
+  "emby_url": "http://127.0.0.1:8096",
+  "admin_credentials_path": "/root/emby-deploy/admin-credentials.json",
+  "emby_library_db": "/var/lib/emby/data/library.db",
+  "state_dir": "/var/lib/emby-enhancer",
+  "trigger_file": "/var/lib/emby-enhancer/inbox.trigger",
+  "library_roots": [
+    "/srv/emby/openlist/library_movies",
+    "/srv/emby/openlist/library_series"
+  ],
+  "enable_search": true,
+  "enable_multiversion": true,
+  "enable_mediainfo": true,
+  "enable_douban": true,
+  "enable_intro_skip": true,
+  "enable_memory_guard": true,
+  "search_refresh_seconds": 180,
+  "search_max_results": 60,
+  "mediainfo_delay_seconds": 1.5,
+  "mediainfo_batch_limit": 30,
+  "mediainfo_poll_seconds": 120,
+  "douban_delay_seconds": 4.0,
+  "douban_batch_limit": 15,
+  "douban_poll_seconds": 300,
+  "douban_write_rating_to_tagline": true,
+  "intro_delay_seconds": 1.5,
+  "intro_batch_limit": 25,
+  "intro_poll_seconds": 300,
+  "memory_limit_mb": 2200,
+  "memory_check_seconds": 120,
+  "memory_restart_cooldown_seconds": 3600,
+  "daemon_tick_seconds": 10
+}

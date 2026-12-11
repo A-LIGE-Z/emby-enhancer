@@ -1,0 +1,162 @@
+"""Unified automated background daemon for emby-enhancer.
+
+Event-driven (watches /var/lib/emby-enhancer/inbox.trigger touched by inbox_organizer)
+plus low-frequency periodic sweeps. Runs at lowest CPU priority (nice 19) and never
+blocks STRM sync, library ingest, or user playback.
+"""
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+
+from .config import load_config
+from .douban_enricher import DoubanEnricher
+from .emby_client import EmbyClient
+from .guard_monitor import MemoryGuard
+from .intro_skipper import IntroSkipper
+from .mediainfo_worker import MediaInfoWorker
+from .state_db import StateDB
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+LOG = logging.getLogger("emby-enhancer.daemon")
+
+
+class EnhancerDaemon:
+    def __init__(self, config_path: str | None = None):
+        self.cfg = load_config(config_path)
+        Path(self.cfg.state_dir).mkdir(parents=True, exist_ok=True)
+        self.db = StateDB(self.cfg.db_path)
+        self.client = EmbyClient(
+            base_url=self.cfg.emby_url,
+            credentials_path=self.cfg.admin_credentials_path,
+            device_id="emby-enhancer-daemon",
+        )
+        self.mediainfo = MediaInfoWorker(self.cfg, self.db, self.client)
+        self.douban = DoubanEnricher(self.cfg, self.db, self.client)
+        self.intro = IntroSkipper(self.cfg, self.db, self.client)
+        self.guard = MemoryGuard(self.cfg, self.client)
+        self._stop = threading.Event()
+        self._last_trigger = 0.0
+        self._status = {
+            "started_at": time.time(),
+            "last_tick": 0.0,
+            "mediainfo": {},
+            "douban": {},
+            "intro": {},
+            "guard": {},
+            "db": {},
+        }
+
+    def stop(self, *_args):
+        LOG.info("Shutdown signal received; stopping emby-enhancer daemon...")
+        self._stop.set()
+
+    def _write_status(self):
+        self._status["last_tick"] = time.time()
+        self._status["db"] = self.db.summary_stats()
+        tmp = self.cfg.status_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self._status, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.cfg.status_path)
+
+    def _trigger_fired(self) -> bool:
+        try:
+            tp = Path(self.cfg.trigger_file)
+            if tp.exists():
+                mt = tp.stat().st_mtime
+                if mt > self._last_trigger:
+                    self._last_trigger = mt
+                    return True
+        except OSError:
+            pass
+        return False
+
+    def run_once(self) -> dict:
+        for name, fn in (
+            ("guard", self.guard.check),
+            ("mediainfo", self.mediainfo.run_cycle),
+            ("douban", self.douban.run_cycle),
+            ("intro", self.intro.run_cycle),
+        ):
+            try:
+                self._status[name] = fn()
+            except Exception as exc:
+                LOG.warning("Module %s cycle error: %s", name, exc)
+                self._status[name] = {"error": str(exc)}
+        self._write_status()
+        return self._status
+
+    def run_forever(self):
+        LOG.info("emby-enhancer daemon started (state_dir=%s)", self.cfg.state_dir)
+        last_mi = 0.0
+        last_db = 0.0
+        last_in = 0.0
+        last_gd = 0.0
+
+        while not self._stop.is_set():
+            now = time.monotonic()
+            triggered = self._trigger_fired()
+            if triggered:
+                LOG.info("Inbox trigger detected; scheduling immediate incremental enhancement")
+
+            if (now - last_gd) >= self.cfg.memory_check_seconds:
+                try:
+                    self._status["guard"] = self.guard.check()
+                except Exception as exc:
+                    LOG.warning("Guard check failed: %s", exc)
+                last_gd = time.monotonic()
+
+            if triggered or (now - last_mi) >= self.cfg.mediainfo_poll_seconds:
+                try:
+                    self._status["mediainfo"] = self.mediainfo.run_cycle()
+                except Exception as exc:
+                    LOG.warning("MediaInfo cycle failed: %s", exc)
+                last_mi = time.monotonic()
+
+            if self._stop.is_set():
+                break
+
+            if triggered or (now - last_db) >= self.cfg.douban_poll_seconds:
+                try:
+                    self._status["douban"] = self.douban.run_cycle()
+                except Exception as exc:
+                    LOG.warning("Douban cycle failed: %s", exc)
+                last_db = time.monotonic()
+
+            if self._stop.is_set():
+                break
+
+            if triggered or (now - last_in) >= self.cfg.intro_poll_seconds:
+                try:
+                    self._status["intro"] = self.intro.run_cycle()
+                except Exception as exc:
+                    LOG.warning("Intro cycle failed: %s", exc)
+                last_in = time.monotonic()
+
+            self._write_status()
+            self._stop.wait(self.cfg.daemon_tick_seconds)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="emby-enhancer automated background daemon")
+    parser.add_argument("--config", default=None, help="Path to config.json")
+    parser.add_argument("--once", action="store_true", help="Run one cycle and exit")
+    args = parser.parse_args()
+
+    daemon = EnhancerDaemon(args.config)
+    signal.signal(signal.SIGTERM, daemon.stop)
+    signal.signal(signal.SIGINT, daemon.stop)
+
+    if args.once:
+        res = daemon.run_once()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        daemon.run_forever()
+
+
+if __name__ == "__main__":
+    main()
