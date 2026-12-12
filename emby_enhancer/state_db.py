@@ -57,7 +57,13 @@ CREATE TABLE IF NOT EXISTS file_baseline (
     baseline_size INTEGER NOT NULL,
     last_seen_size INTEGER NOT NULL,
     last_seen_at REAL NOT NULL,
-    status TEXT NOT NULL
+    status TEXT NOT NULL,
+    mount_root TEXT DEFAULT '',
+    tier TEXT DEFAULT 'daily',
+    last_deep_checked_at REAL DEFAULT 0,
+    pending_reason TEXT DEFAULT '',
+    pending_detail TEXT DEFAULT '',
+    pending_since REAL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS censorship_alerts (
@@ -90,6 +96,21 @@ class StateDB:
             conn = self._connect()
             try:
                 conn.executescript(SCHEMA)
+                # Safe online migration for existing file_baseline tables
+                existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(file_baseline)").fetchall()}
+                migrations = [
+                    ("mount_root", "TEXT DEFAULT ''"),
+                    ("tier", "TEXT DEFAULT 'daily'"),
+                    ("last_deep_checked_at", "REAL DEFAULT 0"),
+                    ("pending_reason", "TEXT DEFAULT ''"),
+                    ("pending_detail", "TEXT DEFAULT ''"),
+                    ("pending_since", "REAL DEFAULT 0"),
+                ]
+                for col, col_def in migrations:
+                    if col not in existing_cols:
+                        conn.execute(f"ALTER TABLE file_baseline ADD COLUMN {col} {col_def}")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_fb_tier_deep ON file_baseline(tier, status, last_deep_checked_at)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_fb_pending ON file_baseline(pending_since) WHERE pending_reason != ''")
                 conn.commit()
             finally:
                 conn.close()
@@ -289,36 +310,159 @@ class StateDB:
                 conn.close()
 
     # --- Censorship baseline & alerts ---
-    def all_file_baselines(self) -> dict[str, dict]:
+    def all_file_baselines(self, mount_root: str | None = None) -> dict[str, dict]:
         with self._lock:
             conn = self._connect()
             try:
-                rows = conn.execute("SELECT * FROM file_baseline").fetchall()
+                if mount_root:
+                    rows = conn.execute(
+                        "SELECT * FROM file_baseline WHERE mount_root = ? OR cloud_path LIKE ?",
+                        (mount_root, mount_root.rstrip("/") + "/%"),
+                    ).fetchall()
+                else:
+                    rows = conn.execute("SELECT * FROM file_baseline").fetchall()
                 return {r["cloud_path"]: dict(r) for r in rows}
             finally:
                 conn.close()
 
     def upsert_file_baselines_bulk(self, rows: list[tuple]):
+        """Accepts 6-tuple (legacy) or 8-tuple (cloud_path, group_name, baseline_size, last_seen_size, last_seen_at, status, mount_root, tier)."""
         if not rows:
             return
+        norm_rows = []
+        for r in rows:
+            if len(r) == 6:
+                cp = r[0]
+                parts = [p for p in cp.split("/") if p]
+                mr = f"/{parts[0]}" if parts else ""
+                norm_rows.append((*r, mr, "daily"))
+            else:
+                norm_rows.append(r[:8])
         with self._lock:
             conn = self._connect()
             try:
                 conn.executemany(
                     """
                     INSERT INTO file_baseline
-                        (cloud_path, group_name, baseline_size, last_seen_size, last_seen_at, status)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                        (cloud_path, group_name, baseline_size, last_seen_size, last_seen_at, status, mount_root, tier)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(cloud_path) DO UPDATE SET
                         group_name=excluded.group_name,
                         baseline_size=excluded.baseline_size,
                         last_seen_size=excluded.last_seen_size,
                         last_seen_at=excluded.last_seen_at,
-                        status=excluded.status
+                        status=excluded.status,
+                        mount_root=CASE WHEN excluded.mount_root != '' THEN excluded.mount_root ELSE file_baseline.mount_root END,
+                        tier=excluded.tier
                     """,
-                    rows,
+                    norm_rows,
                 )
                 conn.commit()
+            finally:
+                conn.close()
+
+    def set_file_pending(self, cloud_path: str, reason: str, detail: str, since: float):
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE file_baseline SET pending_reason=?, pending_detail=?, pending_since=? WHERE cloud_path=?",
+                    (reason, detail, since, cloud_path),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def clear_file_pending(self, cloud_path: str, deep_checked_at: float | None = None, new_status: str | None = None):
+        with self._lock:
+            conn = self._connect()
+            try:
+                if deep_checked_at is not None and new_status is not None:
+                    conn.execute(
+                        "UPDATE file_baseline SET pending_reason='', pending_detail='', pending_since=0, last_deep_checked_at=?, status=? WHERE cloud_path=?",
+                        (deep_checked_at, new_status, cloud_path),
+                    )
+                elif deep_checked_at is not None:
+                    conn.execute(
+                        "UPDATE file_baseline SET pending_reason='', pending_detail='', pending_since=0, last_deep_checked_at=? WHERE cloud_path=?",
+                        (deep_checked_at, cloud_path),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE file_baseline SET pending_reason='', pending_detail='', pending_since=0 WHERE cloud_path=?",
+                        (cloud_path,),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def mark_deep_checked(self, cloud_path: str, checked_at: float, real_size: int | None = None):
+        with self._lock:
+            conn = self._connect()
+            try:
+                if real_size is not None and real_size > 0:
+                    conn.execute(
+                        "UPDATE file_baseline SET last_deep_checked_at=?, last_seen_size=?, pending_reason='', pending_detail='', pending_since=0, status='ok' WHERE cloud_path=?",
+                        (checked_at, real_size, cloud_path),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE file_baseline SET last_deep_checked_at=?, pending_reason='', pending_detail='', pending_since=0, status='ok' WHERE cloud_path=?",
+                        (checked_at, cloud_path),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def list_due_pending(self, now: float, reverify_seconds: int, limit: int = 5) -> list[dict]:
+        cutoff = now - reverify_seconds
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM file_baseline WHERE pending_reason != '' AND pending_since > 0 AND pending_since <= ? ORDER BY pending_since ASC LIMIT ?",
+                    (cutoff, limit),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def next_deep_check_file(self, tier: str, stale_before: float) -> dict | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT * FROM file_baseline
+                    WHERE tier = ? AND status = 'ok' AND (pending_reason = '' OR pending_reason IS NULL)
+                      AND last_deep_checked_at < ?
+                    ORDER BY last_deep_checked_at ASC
+                    LIMIT 1
+                    """,
+                    (tier, stale_before),
+                ).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def tier_scan_stats(self, now: float, daily_window_sec: float = 86400, other_window_sec: float = 345600) -> dict:
+        with self._lock:
+            conn = self._connect()
+            try:
+                out = {}
+                for tier, win in (("daily", daily_window_sec), ("cycle4d", other_window_sec)):
+                    total = conn.execute("SELECT COUNT(*) FROM file_baseline WHERE tier = ? AND status != 'removed'", (tier,)).fetchone()[0]
+                    fresh = conn.execute(
+                        "SELECT COUNT(*) FROM file_baseline WHERE tier = ? AND status = 'ok' AND last_deep_checked_at >= ?",
+                        (tier, now - win),
+                    ).fetchone()[0]
+                    pending = conn.execute(
+                        "SELECT COUNT(*) FROM file_baseline WHERE tier = ? AND pending_reason != ''",
+                        (tier,),
+                    ).fetchone()[0]
+                    pct = round((fresh / total * 100.0), 1) if total else 0.0
+                    out[tier] = {"total": total, "checked_in_window": fresh, "pending_reverify": pending, "progress_pct": pct}
+                return out
             finally:
                 conn.close()
 

@@ -64,6 +64,24 @@ class EnhancerConfig:
     censorship_cooldown_seconds: int = 86400
     censorship_min_baseline_mb: int = 100
     censorship_max_replaced_mb: int = 30
+    censorship_reverify_seconds: int = 900
+    censorship_daily_mounts: list = field(default_factory=list)
+    censorship_other_mounts: list = field(default_factory=list)
+    censorship_daily_cycle_hours: float = 20.0
+    censorship_other_cycle_hours: float = 84.0
+    censorship_l1_refresh_hours: float = 24.0
+    censorship_min_probe_interval_seconds: float = 2.5
+    censorship_exclude_names: list = field(default_factory=lambda: [".cloud-transfer-staging", ".cloud-transfer"])
+    censorship_ignore_missing_prefixes: list = field(default_factory=list)
+    censorship_strm_reuse_prefix: str = ""
+    censorship_max_cpu_pct: float = 70.0
+    censorship_max_load1: float = 1.5
+    censorship_min_avail_mem_mb: int = 550
+    censorship_blackout_start: str = "02:50"
+    censorship_blackout_end: str = "04:10"
+    openlist_url: str = "http://127.0.0.1:5244"
+    openlist_username: str = ""
+    openlist_password: str = ""
     notify_astrbot_url: str = ""
     notify_astrbot_api_key: str = ""
     notify_astrbot_umo: str = ""

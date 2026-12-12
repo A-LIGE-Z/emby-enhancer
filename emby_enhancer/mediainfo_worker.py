@@ -35,6 +35,7 @@ class MediaInfoWorker:
         self.cfg = cfg
         self.db = db
         self.client = client
+        self._attempt_cooldown: dict[int, float] = {}
 
     def snapshot_existing_from_emby(self, limit: int = 500) -> int:
         """Persist already-probed STRM items from Emby library.db into our sidecar SQLite cache."""
@@ -104,10 +105,12 @@ class MediaInfoWorker:
         return saved
 
     def list_unprobed(self, limit: int = 30) -> list[tuple[int, str, str]]:
-        """Return unprobed Movies first, then unprobed Season-first Episodes."""
+        """Return unprobed Movies first, then unprobed Season-first Episodes (skipping cached/cooldown items)."""
         db_path = Path(self.cfg.emby_library_db)
         if not db_path.exists():
             return []
+        fetch_lim = max(limit * 8, 200)
+        now = time.monotonic()
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15.0)
         try:
             movies = con.execute(
@@ -118,25 +121,35 @@ class MediaInfoWorker:
                 ORDER BY Id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (fetch_lim,),
             ).fetchall()
-            rem = max(0, limit - len(movies))
-            eps = []
-            if rem > 0:
-                eps = con.execute(
-                    """
-                    SELECT Id, Name, Path FROM MediaItems
-                    WHERE type = 8 AND Path LIKE '%.strm'
-                      AND IndexNumber = 1
-                      AND NOT EXISTS (SELECT 1 FROM MediaStreams2 s WHERE s.ItemId = MediaItems.Id)
-                    ORDER BY Id DESC
-                    LIMIT ?
-                    """,
-                    (rem,),
-                ).fetchall()
-            return list(movies) + list(eps)
+            eps = con.execute(
+                """
+                SELECT Id, Name, Path FROM MediaItems
+                WHERE type = 8 AND Path LIKE '%.strm'
+                  AND IndexNumber = 1
+                  AND NOT EXISTS (SELECT 1 FROM MediaStreams2 s WHERE s.ItemId = MediaItems.Id)
+                ORDER BY Id DESC
+                LIMIT ?
+                """,
+                (fetch_lim,),
+            ).fetchall()
         finally:
             con.close()
+
+        selected: list[tuple[int, str, str]] = []
+        for item_id, name, path in list(movies) + list(eps):
+            if len(selected) >= limit:
+                break
+            last_try = self._attempt_cooldown.get(item_id, 0.0)
+            if last_try and (now - last_try) < 86400.0:
+                continue
+            key = canonical_strm_key(path)
+            if key and self.db.get_mediainfo(key) is not None:
+                self._attempt_cooldown[item_id] = now
+                continue
+            selected.append((item_id, name, path))
+        return selected
 
     def run_cycle(self) -> dict:
         if not self.cfg.enable_mediainfo:
@@ -164,6 +177,7 @@ class MediaInfoWorker:
                     break
             except Exception:
                 pass
+            self._attempt_cooldown[item_id] = time.monotonic()
             try:
                 params = {"UserId": user_id} if user_id else {}
                 data = self.client.post(f"Items/{item_id}/PlaybackInfo", params=params, body={}, timeout=45)

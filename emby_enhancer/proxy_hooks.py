@@ -373,5 +373,11 @@ class ProxyEnhancer:
             "multiversion_beautified": self._multiversion_hits,
             "intro_injected": self._intro_injections,
             "recent_censorship_alerts": self.db.recent_censorship_alerts(limit=10),
+            "censorship_tiers": self.db.tier_scan_stats(
+                time.time(),
+                daily_window_sec=self.cfg.censorship_daily_cycle_hours * 3600.0,
+                other_window_sec=self.cfg.censorship_other_cycle_hours * 3600.0,
+            ),
+            "censorship_guard": (daemon_status.get("censorship") or {}).get("guard") or {},
             "daemon": daemon_status,
         }

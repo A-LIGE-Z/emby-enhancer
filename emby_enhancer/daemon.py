@@ -43,7 +43,7 @@ class EnhancerDaemon:
         self.intro = IntroSkipper(self.cfg, self.db, self.client)
         self.guard = MemoryGuard(self.cfg, self.client)
         self.notifier = Notifier(self.cfg)
-        self.censorship = CensorshipMonitor(self.cfg, self.db, self.notifier)
+        self.censorship = CensorshipMonitor(self.cfg, self.db, self.notifier, emby_client=self.client)
         self._stop = threading.Event()
         self._last_trigger = 0.0
         self._status = {
@@ -124,6 +124,20 @@ class EnhancerDaemon:
                     LOG.warning("Censorship check failed: %s", exc)
                 last_cs = time.monotonic()
 
+            if self._stop.is_set():
+                break
+
+            # Dynamically paced single-file L2 deep check & 15-min double-confirm step (yields under load)
+            try:
+                step_res = self.censorship.run_deep_step()
+                cs_slot = self._status.setdefault("censorship", {})
+                cs_slot["guard"] = self.censorship.guard_snapshot()
+                if step_res and step_res.get("action") != "idle":
+                    cs_slot["last_deep_step"] = step_res
+            except Exception as exc:
+                LOG.warning("Censorship deep step failed: %s", exc)
+            self._write_status()
+
             if triggered or (now - last_mi) >= self.cfg.mediainfo_poll_seconds:
                 try:
                     self._status["mediainfo"] = self.mediainfo.run_cycle()
@@ -152,7 +166,8 @@ class EnhancerDaemon:
                 last_in = time.monotonic()
 
             self._write_status()
-            self._stop.wait(self.cfg.daemon_tick_seconds)
+            sleep_sec = self.censorship.next_sleep_seconds(self.cfg.daemon_tick_seconds)
+            self._stop.wait(sleep_sec)
 
 
 def main():
