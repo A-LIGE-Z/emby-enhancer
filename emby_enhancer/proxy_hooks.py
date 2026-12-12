@@ -16,10 +16,12 @@ import time
 import urllib.parse
 import urllib.request
 
+from .censorship_monitor import CensorshipMonitor
 from .config import EnhancerConfig, load_config
 from .emby_client import EmbyClient
 from .intro_skipper import merge_chapters_with_intro
 from .multiversion import beautify_media_sources
+from .notifier import Notifier
 from .search_engine import SearchEngine
 from .state_db import StateDB
 
@@ -85,6 +87,8 @@ class ProxyEnhancer:
         )
         self.search_engine = SearchEngine()
         self.db = StateDB(self.cfg.db_path)
+        self.notifier = Notifier(self.cfg)
+        self.censorship = CensorshipMonitor(self.cfg, self.db, self.notifier)
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._stop = threading.Event()
         self._last_trigger_mtime = 0.0
@@ -332,6 +336,17 @@ class ProxyEnhancer:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return 200, "application/json; charset=utf-8", body
 
+    def report_playback_failure(self, item_id: str, strm_url: str, error_text: str):
+        """Non-blocking hook invoked when emby-302-proxy fails to resolve a STRM link."""
+        if not self.cfg.enable_censorship_monitor:
+            return
+        def _bg():
+            try:
+                self.censorship.report_playback_blocked(item_id, strm_url, error_text)
+            except Exception as exc:
+                LOG.warning("Async playback censorship check failed: %s", exc)
+        threading.Thread(target=_bg, name="enhancer-censor-report", daemon=True).start()
+
     def status_payload(self) -> dict:
         daemon_status = {}
         try:
@@ -348,6 +363,7 @@ class ProxyEnhancer:
                 "douban": self.cfg.enable_douban,
                 "intro_skip": self.cfg.enable_intro_skip,
                 "memory_guard": self.cfg.enable_memory_guard,
+                "censorship_monitor": self.cfg.enable_censorship_monitor,
             },
             "search": {
                 **self.search_engine.stats(),
@@ -356,5 +372,6 @@ class ProxyEnhancer:
             },
             "multiversion_beautified": self._multiversion_hits,
             "intro_injected": self._intro_injections,
+            "recent_censorship_alerts": self.db.recent_censorship_alerts(limit=10),
             "daemon": daemon_status,
         }

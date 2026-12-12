@@ -23,6 +23,11 @@
    - 入库脚本只需 `touch /var/lib/emby-enhancer/inbox.trigger`（0ms）即可异步唤醒全部增强队列；
    - 监控 `EmbyServer` 内存，超阈值且 `0` 活跃播放会话时自动优雅重启；
    - 提供 `/_enhancer/status` JSON 健康统计接口。
+7. **资源被和谐 / 失效三层监控与推送通知（v1.1.0）**
+   - **硬和谐（文件消失/下架）**：基于 `strm_sync` 本地快照零流量检测已下架文件（带 `≥20%` 大面积断连保护防误报）；
+   - **软和谐（8 秒违规提示片替换）**：自动发现原大小 `≥100MB` 的视频骤降 `≥80%` 且 `<30MB`；
+   - **点播实时拦截**：`emby-302-proxy` 解析直链触发 `403`/`404`/违规关键词时毫秒级异步上报；
+   - 支持 **AstrBot IM / 通用 Webhook** 推送，按剧集/电影目录聚合消息，24 小时去重防刷屏。
 
 ## 快速开始
 
@@ -40,6 +45,10 @@ cp config.example.json /etc/emby-enhancer/config.json
 所有功能均支持在 `/etc/emby-enhancer/config.json` 中独立开关（`enable_search`、`enable_multiversion`、`enable_mediainfo`、`enable_douban`、`enable_intro_skip`、`enable_memory_guard`）。
 
 ### 3. 运行与托管
+- 测试通知通道：
+  ```bash
+  python3 -m emby_enhancer.daemon --test-notify
+  ```
 - 单次巡检：
   ```bash
   python3 -m emby_enhancer.daemon --once

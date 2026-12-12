@@ -15,6 +15,7 @@ class EnhancerConfig:
     emby_url: str = "http://127.0.0.1:8096"
     admin_credentials_path: str = "/root/emby-deploy/admin-credentials.json"
     emby_library_db: str = "/var/lib/emby/data/library.db"
+    strm_sync_state_path: str = "/var/lib/emby-strm-sync/state.json"
     state_dir: str = "/var/lib/emby-enhancer"
     trigger_file: str = "/var/lib/emby-enhancer/inbox.trigger"
     library_roots: list = field(
@@ -31,6 +32,7 @@ class EnhancerConfig:
     enable_douban: bool = True
     enable_intro_skip: bool = True
     enable_memory_guard: bool = True
+    enable_censorship_monitor: bool = True
 
     # Search engine tuning
     search_refresh_seconds: int = 180
@@ -56,6 +58,17 @@ class EnhancerConfig:
     memory_limit_mb: int = 2200
     memory_check_seconds: int = 120
     memory_restart_cooldown_seconds: int = 3600
+
+    # Censorship / takedown monitor & notifications (credentials live only in local config.json)
+    censorship_poll_seconds: int = 300
+    censorship_cooldown_seconds: int = 86400
+    censorship_min_baseline_mb: int = 100
+    censorship_max_replaced_mb: int = 30
+    notify_astrbot_url: str = ""
+    notify_astrbot_api_key: str = ""
+    notify_astrbot_umo: str = ""
+    notify_webhook_url: str = ""
+    notify_webhook_token: str = ""
 
     # Daemon loop base sleep
     daemon_tick_seconds: int = 10

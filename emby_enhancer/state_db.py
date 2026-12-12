@@ -50,6 +50,24 @@ CREATE TABLE IF NOT EXISTS kv_meta (
     value TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS file_baseline (
+    cloud_path TEXT PRIMARY KEY,
+    group_name TEXT,
+    baseline_size INTEGER NOT NULL,
+    last_seen_size INTEGER NOT NULL,
+    last_seen_at REAL NOT NULL,
+    status TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS censorship_alerts (
+    file_key TEXT PRIMARY KEY,
+    group_name TEXT,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    status TEXT NOT NULL,
+    notified_at REAL NOT NULL
+);
 """
 
 
@@ -270,6 +288,105 @@ class StateDB:
             finally:
                 conn.close()
 
+    # --- Censorship baseline & alerts ---
+    def all_file_baselines(self) -> dict[str, dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT * FROM file_baseline").fetchall()
+                return {r["cloud_path"]: dict(r) for r in rows}
+            finally:
+                conn.close()
+
+    def upsert_file_baselines_bulk(self, rows: list[tuple]):
+        if not rows:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executemany(
+                    """
+                    INSERT INTO file_baseline
+                        (cloud_path, group_name, baseline_size, last_seen_size, last_seen_at, status)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cloud_path) DO UPDATE SET
+                        group_name=excluded.group_name,
+                        baseline_size=excluded.baseline_size,
+                        last_seen_size=excluded.last_seen_size,
+                        last_seen_at=excluded.last_seen_at,
+                        status=excluded.status
+                    """,
+                    rows,
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def get_censorship_alert(self, file_key: str) -> dict | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM censorship_alerts WHERE file_key = ?", (file_key,)
+                ).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def put_censorship_alert(
+        self,
+        file_key: str,
+        group_name: str,
+        reason: str,
+        detail: str,
+        status: str,
+        notified_at: float,
+    ):
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO censorship_alerts
+                        (file_key, group_name, reason, detail, status, notified_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(file_key) DO UPDATE SET
+                        group_name=excluded.group_name,
+                        reason=excluded.reason,
+                        detail=excluded.detail,
+                        status=excluded.status,
+                        notified_at=excluded.notified_at
+                    """,
+                    (file_key, group_name, reason, detail, status, notified_at),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def mark_censorship_recovered(self, file_key: str, recovered_at: float):
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE censorship_alerts SET status='recovered', notified_at=? WHERE file_key=?",
+                    (recovered_at, file_key),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def recent_censorship_alerts(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT group_name, reason, detail, status, notified_at FROM censorship_alerts WHERE status='alerted' ORDER BY notified_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
     def summary_stats(self) -> dict:
         with self._lock:
             conn = self._connect()
@@ -279,12 +396,16 @@ class StateDB:
                 db_all = conn.execute("SELECT COUNT(*) FROM douban_cache").fetchone()[0]
                 in_ok = conn.execute("SELECT COUNT(*) FROM intro_cache WHERE status='ok'").fetchone()[0]
                 in_all = conn.execute("SELECT COUNT(*) FROM intro_cache").fetchone()[0]
+                bl_all = conn.execute("SELECT COUNT(*) FROM file_baseline").fetchone()[0]
+                cs_active = conn.execute("SELECT COUNT(*) FROM censorship_alerts WHERE status='alerted'").fetchone()[0]
                 return {
                     "mediainfo_cached": mi,
                     "douban_matched": db_ok,
                     "douban_total": db_all,
                     "intro_matched": in_ok,
                     "intro_total": in_all,
+                    "baseline_files": bl_all,
+                    "active_censorship_alerts": cs_active,
                 }
             finally:
                 conn.close()

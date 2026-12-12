@@ -14,12 +14,14 @@ import sys
 import threading
 import time
 
+from .censorship_monitor import CensorshipMonitor
 from .config import load_config
 from .douban_enricher import DoubanEnricher
 from .emby_client import EmbyClient
 from .guard_monitor import MemoryGuard
 from .intro_skipper import IntroSkipper
 from .mediainfo_worker import MediaInfoWorker
+from .notifier import Notifier
 from .state_db import StateDB
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
@@ -40,6 +42,8 @@ class EnhancerDaemon:
         self.douban = DoubanEnricher(self.cfg, self.db, self.client)
         self.intro = IntroSkipper(self.cfg, self.db, self.client)
         self.guard = MemoryGuard(self.cfg, self.client)
+        self.notifier = Notifier(self.cfg)
+        self.censorship = CensorshipMonitor(self.cfg, self.db, self.notifier)
         self._stop = threading.Event()
         self._last_trigger = 0.0
         self._status = {
@@ -49,6 +53,7 @@ class EnhancerDaemon:
             "douban": {},
             "intro": {},
             "guard": {},
+            "censorship": {},
             "db": {},
         }
 
@@ -78,6 +83,7 @@ class EnhancerDaemon:
     def run_once(self) -> dict:
         for name, fn in (
             ("guard", self.guard.check),
+            ("censorship", self.censorship.run_cycle),
             ("mediainfo", self.mediainfo.run_cycle),
             ("douban", self.douban.run_cycle),
             ("intro", self.intro.run_cycle),
@@ -96,6 +102,7 @@ class EnhancerDaemon:
         last_db = 0.0
         last_in = 0.0
         last_gd = 0.0
+        last_cs = 0.0
 
         while not self._stop.is_set():
             now = time.monotonic()
@@ -109,6 +116,13 @@ class EnhancerDaemon:
                 except Exception as exc:
                     LOG.warning("Guard check failed: %s", exc)
                 last_gd = time.monotonic()
+
+            if triggered or (now - last_cs) >= self.cfg.censorship_poll_seconds:
+                try:
+                    self._status["censorship"] = self.censorship.run_cycle()
+                except Exception as exc:
+                    LOG.warning("Censorship check failed: %s", exc)
+                last_cs = time.monotonic()
 
             if triggered or (now - last_mi) >= self.cfg.mediainfo_poll_seconds:
                 try:
@@ -145,11 +159,26 @@ def main():
     parser = argparse.ArgumentParser(description="emby-enhancer automated background daemon")
     parser.add_argument("--config", default=None, help="Path to config.json")
     parser.add_argument("--once", action="store_true", help="Run one cycle and exit")
+    parser.add_argument("--test-notify", action="store_true", help="Send a test alert notification and exit")
     args = parser.parse_args()
 
     daemon = EnhancerDaemon(args.config)
     signal.signal(signal.SIGTERM, daemon.stop)
     signal.signal(signal.SIGINT, daemon.stop)
+
+    if args.test_notify:
+        stats = daemon.db.summary_stats()
+        res = daemon.notifier.send(
+            "✅ Emby 资源和谐监控通知测试",
+            (
+                f"推送通道已连通！当前已纳管基线文件 {stats.get('baseline_files', 0)} 个，"
+                f"MediaInfo 缓存 {stats.get('mediainfo_cached', 0)} 条。\n"
+                "监测范围：文件消失下架 / 大小骤降疑似替换为违规提示片 / 点播 302 报错拦截（24 小时防刷屏去重）。"
+            ),
+            level="info",
+        )
+        print(json.dumps({"ok": any(v.get("ok") for v in res.values()), "channels": res}, ensure_ascii=False))
+        return
 
     if args.once:
         res = daemon.run_once()

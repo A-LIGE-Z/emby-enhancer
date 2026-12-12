@@ -2,6 +2,7 @@
   "emby_url": "http://127.0.0.1:8096",
   "admin_credentials_path": "/root/emby-deploy/admin-credentials.json",
   "emby_library_db": "/var/lib/emby/data/library.db",
+  "strm_sync_state_path": "/var/lib/emby-strm-sync/state.json",
   "state_dir": "/var/lib/emby-enhancer",
   "trigger_file": "/var/lib/emby-enhancer/inbox.trigger",
   "library_roots": [
@@ -14,6 +15,7 @@
   "enable_douban": true,
   "enable_intro_skip": true,
   "enable_memory_guard": true,
+  "enable_censorship_monitor": true,
   "search_refresh_seconds": 180,
   "search_max_results": 60,
   "mediainfo_delay_seconds": 1.5,
@@ -29,5 +31,14 @@
   "memory_limit_mb": 2200,
   "memory_check_seconds": 120,
   "memory_restart_cooldown_seconds": 3600,
+  "censorship_poll_seconds": 300,
+  "censorship_cooldown_seconds": 86400,
+  "censorship_min_baseline_mb": 100,
+  "censorship_max_replaced_mb": 30,
+  "notify_astrbot_url": "",
+  "notify_astrbot_api_key": "",
+  "notify_astrbot_umo": "",
+  "notify_webhook_url": "",
+  "notify_webhook_token": "",
   "daemon_tick_seconds": 10
 }
